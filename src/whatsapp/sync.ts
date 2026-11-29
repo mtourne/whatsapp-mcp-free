@@ -39,7 +39,11 @@ function normalized(jid: string | null | undefined): string | null {
 }
 
 class Ingest {
-  constructor(private readonly archive: Archive) {}
+  constructor(
+    private readonly archive: Archive,
+    // Called before an edit, deletion or reaction is applied, so a target still staged can be imported first.
+    private readonly beforeChange: (chatJid: string, id: string) => void = () => {},
+  ) {}
 
   canonical(jid: string | null | undefined): string | null {
     const id = normalized(jid)
@@ -166,6 +170,7 @@ class Ingest {
       const chatJid = this.canonical(event.remoteJid)
       if (!chatJid) continue
       const { id } = event
+      this.beforeChange(chatJid, id)
       if (event.type === "edit" && this.archive.applyEdit(chatJid, id, event.text)) {
         applied.push({ type: "edit", chatJid, id })
       }
@@ -206,11 +211,24 @@ export interface SyncHooks {
   readonly onHistoryBatch?: (progress: number | null) => void
   /** False drops events, as for a number that does not own the archive. */
   readonly accepts?: () => boolean
+  /** Takes the messages of an initial history batch to store later; returns those to write now. */
+  readonly stageHistory?: (messages: readonly WAMessage[]) => readonly WAMessage[]
+  /** Runs before a change to (chatJid, id) is applied. */
+  readonly beforeChange?: (chatJid: string, id: string) => void
+}
+
+/** Writes messages as live or history sync would, for messages that were staged first. */
+export function ingestMessages(
+  archive: Archive,
+  messages: readonly WAMessage[],
+): { saved: MessageInput[]; changes: ArchiveChange[] } {
+  const { saved, changes } = new Ingest(archive).messages(messages)
+  return { saved, changes }
 }
 
 export function syncArchive(socket: Socket, archive: Archive, hooks: SyncHooks = {}): void {
   const ev = guardedEvents(socket.ev, hooks.accepts ?? (() => true))
-  const ingest = new Ingest(archive)
+  const ingest = new Ingest(archive, hooks.beforeChange)
   const chats = (list: readonly Partial<Chat>[]) =>
     archive.saveChats(list.map((chat) => ingest.chat(chat)).filter((chat) => chat !== null))
 
@@ -218,10 +236,14 @@ export function syncArchive(socket: Socket, archive: Archive, hooks: SyncHooks =
     for (const { lid, pn } of batch.lidPnMappings ?? []) ingest.pair(lid, pn)
     for (const contact of batch.contacts) ingest.contact(contact, "history")
     chats(batch.chats)
+    const onDemand = batch.syncType === proto.HistorySync.HistorySyncType.ON_DEMAND
+    // Messages someone asked for (load_older_messages) are written now; the initial sync can wait.
+    const now =
+      onDemand || !hooks.stageHistory ? batch.messages : hooks.stageHistory(batch.messages)
     // Saved first: an optional call would skip evaluating its argument.
-    const { saved } = ingest.messages(batch.messages)
+    const { saved } = ingest.messages(now)
     hooks.onMessages?.(saved, "history")
-    if (batch.syncType !== proto.HistorySync.HistorySyncType.ON_DEMAND) {
+    if (!onDemand) {
       hooks.onHistoryBatch?.(batch.progress ?? null)
     }
   })

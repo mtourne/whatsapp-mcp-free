@@ -25,6 +25,10 @@ Reads show images, stickers, videos and documents only by their caption and size
 
 Times are shown in the account's time zone as "YYYY-MM-DD HH:mm". Date filters accept the same format, a bare date, or ISO 8601 with an offset.
 
+For a briefing or "what haven't I answered", call get_pending: one call returns the chats waiting on the user (direct chats whose last message is someone else's, and group messages that mention or reply to the user), with the unanswered messages. Offer drafts, and send only once the user approves.
+
+History from before linking is imported gradually (Workers Free limits writes per day). Until then search_messages still finds it by scanning, and reading a chat imports what it shows. get_status reports how much is still staged. Chats marked deep with set_deep_chat import first and have their voice messages transcribed in the background, so search reaches what was said in them.
+
 Sending is visible to other people and cannot be taken back silently: confirm intent before send_message, edit_message, delete_message or remove_contact unless the user was explicit.`
 
 // Absent fields only cost the model tokens.
@@ -197,6 +201,7 @@ export function createServer(account: Account, options: ServerOptions): McpServe
     async () => {
       const overview = await account.overview()
       const { oldestMessageAt, newestMessageAt, ...counts } = overview.archive
+      const free = overview.freeTier
       return json({
         state: overview.state,
         me: overview.me,
@@ -208,7 +213,79 @@ export function createServer(account: Account, options: ServerOptions): McpServe
           oldest: oldestMessageAt ? formatLocal(oldestMessageAt, timeZone) : null,
           newest: newestMessageAt ? formatLocal(newestMessageAt, timeZone) : null,
         },
+        history_import: {
+          staged_messages: free.staged.messages,
+          staged_oldest: free.staged.oldestAt ? formatLocal(free.staged.oldestAt, timeZone) : null,
+          imported_today: `${free.importedToday}/${free.importPerDay}`,
+          imported_on_read_today: `${free.touchedToday}/${free.touchPerDay}`,
+          resets: "00:00 UTC",
+        },
+        deep_chats: free.deepChats,
+        deep_transcribed_today_minutes: `${Math.round(free.transcribedSecondsToday / 60)}/${Math.round(free.transcribeSecondsPerDay / 60)}`,
       })
+    },
+  )
+
+  server.registerTool(
+    "get_pending",
+    {
+      title: "What's waiting on me",
+      description:
+        "Chats waiting on the user, most recent first: direct chats whose last message is someone else's, and group messages since the user last wrote there that mention or reply to the user. Each comes with the unanswered messages (voice transcribed). Based on who spoke last, not unread counts. Use for daily briefings and to offer replies.",
+      inputSchema: z.object({
+        since: when
+          .optional()
+          .describe("Only chats with unanswered messages after this time. Default: 3 days ago"),
+        include_groups: z.boolean().default(true),
+        include_muted: z.boolean().default(false),
+        limit: z.number().int().min(1).max(50).default(20),
+        messages_per_chat: z.number().int().min(1).max(20).default(5),
+        transcribe,
+      }),
+      annotations: READ,
+    },
+    async (input) => {
+      const since = toUnix(input.since) ?? Math.floor(Date.now() / 1000) - 3 * 24 * 60 * 60
+      const entries = await account.pending({
+        since,
+        includeGroups: input.include_groups,
+        includeMuted: input.include_muted,
+        limit: input.limit,
+        messagesPerChat: input.messages_per_chat,
+        transcribeVoice: input.transcribe,
+      })
+      return json({
+        pending: entries.map((entry) => ({
+          ...(entry.chat
+            ? presentChat(entry.chat, timeZone)
+            : { jid: entry.chatJid, name: entry.chatJid }),
+          waiting_since: formatLocal(entry.waitingSince, timeZone),
+          unanswered: entry.waiting,
+          ...(entry.myLastAt ? { my_last_message_at: formatLocal(entry.myLastAt, timeZone) } : {}),
+          ...(entry.muted ? { muted: true } : {}),
+          messages: entry.messages.map((message) => presentMessage(message, timeZone)),
+        })),
+      })
+    },
+  )
+
+  server.registerTool(
+    "set_deep_chat",
+    {
+      title: "Mark a chat deep",
+      description:
+        "Marks a chat deep, or back to normal. A deep chat's history is imported before other chats', and its voice messages are transcribed in the background (within a daily allowance), so search_messages reaches what was said in them. Meant for a few chats that matter most.",
+      inputSchema: z.object({ chat, deep: z.boolean().default(true) }),
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (input) => {
+      const result = await account.setDeep(input.chat, input.deep)
+      return json({ jid: result.jid, deep: result.deep, staged_messages: result.staged })
     },
   )
 

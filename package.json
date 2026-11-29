@@ -2,7 +2,7 @@
   "name": "whatsapp-mcp",
   "version": "1.3.0",
   "private": true,
-  "description": "WhatsApp for your AI agents: an MCP server on Cloudflare Workers, one Durable Object per account.",
+  "description": "WhatsApp for your AI agents: an MCP server for one account on Cloudflare Workers Free.",
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
@@ -43,6 +43,9 @@
       },
       "TIMEZONE": {
         "description": "IANA time zone the tools show and read dates in, e.g. `America/Sao_Paulo`."
+      },
+      "ACCOUNTS": {
+        "description": "Account names that exist, comma-separated, e.g. `personal`. Workers Free has room for one account. Empty allows any name."
       },
       "WEBHOOK_TOOLS": {
         "description": "What AI apps can do with webhooks over MCP: `manage` (create, change, delete), `read` (list only) or `off`. The REST API and the pairing page manage them in every mode."

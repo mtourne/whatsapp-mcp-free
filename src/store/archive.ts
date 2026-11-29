@@ -434,7 +434,8 @@ export class Archive {
       if (!trimmed) continue
       this.sql.exec(
         `INSERT INTO names (jid, source, name, seen_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT (jid, source, name) DO UPDATE SET seen_at = MAX(seen_at, excluded.seen_at)`,
+         ON CONFLICT (jid, source, name) DO UPDATE SET seen_at = excluded.seen_at
+         WHERE excluded.seen_at > names.seen_at`,
         id,
         source,
         trimmed,

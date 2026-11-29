@@ -1,18 +1,20 @@
 <div align="center">
 
-# whatsapp-mcp
+# whatsapp-mcp-free
 
-**Give your AI agents your WhatsApp.**
+**Give your AI agents your WhatsApp, on a free Cloudflare account.**
 
 [![MCP server](https://img.shields.io/badge/MCP-server-3cc488?style=flat-square)](https://modelcontextprotocol.io) [![Runs on Cloudflare Workers](https://img.shields.io/badge/runs_on-Cloudflare_Workers-f38020?style=flat-square&logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/durable-objects/) [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-8ba69d?style=flat-square)](LICENSE)
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/felipeadeildo/whatsapp-mcp)
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/mtourne/whatsapp-mcp-free)
 
 <br>
 
 <img src="docs/pairing.png" alt="Pairing page with a QR code inside a camera viewfinder and the three steps to link a device" width="820">
 
 </div>
+
+This is a fork of [felipeadeildo/whatsapp-mcp](https://github.com/felipeadeildo/whatsapp-mcp) that runs one WhatsApp account on [Workers Free](https://developers.cloudflare.com/workers/platform/pricing/). The original needs Workers Paid ($5 a month), because linking a phone writes more rows than Free allows in a day. This fork imports your history gradually instead, within a daily budget. [What this fork changes](#what-this-fork-changes) lists the differences.
 
 whatsapp-mcp lets an AI assistant like Claude read, search and send your WhatsApp messages. It links to your account as a device, the way [WhatsApp Web](https://faq.whatsapp.com/1317564962315842) does, and keeps a searchable archive of your chats in your own [Cloudflare](https://www.cloudflare.com) account. It speaks [MCP](https://modelcontextprotocol.io/introduction), so it works with Claude, ChatGPT, Claude Code, Cursor and other MCP clients.
 
@@ -22,10 +24,10 @@ whatsapp-mcp lets an AI assistant like Claude read, search and send your WhatsAp
 
 ## Get started
 
-You need a [Cloudflare account](https://dash.cloudflare.com/sign-up) on Workers Paid, a [GitHub account](https://github.com/signup) and your phone.
+You need a [Cloudflare account](https://dash.cloudflare.com/sign-up) (the free plan is enough), a [GitHub account](https://github.com/signup) and your phone.
 
 1. Click **Deploy to Cloudflare** above. Cloudflare copies this project to your GitHub and puts it online at `https://whatsapp-mcp.<your-name>.workers.dev`. When it asks for `SECRET`, give it a password of at least 16 characters, like the output of `openssl rand -hex 32`. Anyone who has it can read and send your messages.
-2. Open `https://whatsapp-mcp.<your-name>.workers.dev/accounts/personal`, sign in with `SECRET` and select **Link WhatsApp**. On your phone, go to **Settings → Linked devices → Link a device** and scan the code. `personal` is a name you choose, and each name is a separate WhatsApp account.
+2. Open `https://whatsapp-mcp.<your-name>.workers.dev/accounts/personal`, sign in with `SECRET` and select **Link WhatsApp**. On your phone, go to **Settings → Linked devices → Link a device** and scan the code. `personal` is the one account name this fork allows; `ACCOUNTS` in `wrangler.jsonc` changes it. Workers Free has room for one account.
 3. Add `https://whatsapp-mcp.<your-name>.workers.dev/accounts/personal/mcp` as a custom connector in Claude or ChatGPT, or as a remote MCP server in any other client. It opens your server in the browser, where you sign in with `SECRET` and select **Allow**.
 
 In Claude Code and [pi](https://pi.dev):
@@ -46,6 +48,8 @@ Clients that can set a header can skip the browser and send `Authorization: Bear
 | Tool                  | What it does                                                    |
 | --------------------- | --------------------------------------------------------------- |
 | `get_status`          | Connection state and how much of your history is saved          |
+| `get_pending`         | Chats waiting on your reply, with the unanswered messages       |
+| `set_deep_chat`       | Imports a chat's history first and transcribes its voice notes  |
 | `list_chats`          | Chats in the order your phone shows them, with unread counts    |
 | `find_chats`          | Chats by any name or phone number                               |
 | `find_people`         | People by any name or phone, including group members            |
@@ -160,22 +164,28 @@ The server transcribes a voice message the first time your assistant reads it, a
 
 ## Configuration
 
-| Name                  | Kind     | Purpose                                                                                                      |
-| --------------------- | -------- | ------------------------------------------------------------------------------------------------------------ |
-| `SECRET`              | Secret   | The password of your server, at least 16 characters                                                          |
-| `AUTH_MODE`           | Variable | `oauth` (sign in through the browser), `api_key` (Bearer header) or `both`. `both` if unset                  |
-| `WEBHOOK_TOOLS`       | Variable | What MCP clients can do with webhooks: `manage`, `read` or `off`. `manage` if unset                          |
-| `TIMEZONE`            | Variable | Time zone for dates, like `America/Sao_Paulo`. `UTC` if unset                                                |
-| `TRANSCRIBE_MODEL`    | Variable | `@cf/openai/whisper-large-v3-turbo` (default), `@cf/deepgram/nova-3` or `off`                                |
-| `DESCRIBE_MODEL`      | Variable | `@cf/mistralai/mistral-small-3.1-24b-instruct` (default), `@cf/meta/llama-4-scout-17b-16e-instruct` or `off` |
-| `TRANSCRIBE_LANGUAGE` | Variable | Language of most voice messages, like `pt`. Detected per message if empty                                    |
-| `DESCRIBE_LANGUAGE`   | Variable | Language of image descriptions, like `pt`. English if empty                                                  |
+| Name                      | Kind     | Purpose                                                                                                      |
+| ------------------------- | -------- | ------------------------------------------------------------------------------------------------------------ |
+| `SECRET`                  | Secret   | The password of your server, at least 16 characters                                                          |
+| `AUTH_MODE`               | Variable | `oauth` (sign in through the browser), `api_key` (Bearer header) or `both`. `both` if unset                  |
+| `WEBHOOK_TOOLS`           | Variable | What MCP clients can do with webhooks: `manage`, `read` or `off`. `manage` if unset                          |
+| `TIMEZONE`                | Variable | Time zone for dates, like `America/Sao_Paulo`. `UTC` if unset                                                |
+| `TRANSCRIBE_MODEL`        | Variable | `@cf/openai/whisper-large-v3-turbo` (default), `@cf/deepgram/nova-3` or `off`                                |
+| `DESCRIBE_MODEL`          | Variable | `@cf/mistralai/mistral-small-3.1-24b-instruct` (default), `@cf/meta/llama-4-scout-17b-16e-instruct` or `off` |
+| `TRANSCRIBE_LANGUAGE`     | Variable | Language of most voice messages, like `pt`. Detected per message if empty                                    |
+| `DESCRIBE_LANGUAGE`       | Variable | Language of image descriptions, like `pt`. English if empty                                                  |
+| `ACCOUNTS`                | Variable | Account names that exist, comma-separated. `personal` by default; empty allows any name                      |
+| `IMPORT_PER_DAY`          | Variable | History messages imported per day in the background. `4000` by default                                       |
+| `TOUCH_PER_DAY`           | Variable | History messages imported per day because a read, search or action needed them. `1500` by default            |
+| `DEEP_TRANSCRIBE_MINUTES` | Variable | Minutes of deep chats' voice messages transcribed per day in the background. `120` by default                |
 
 Set them in `wrangler.jsonc`, or with `--var NAME:value` on `wrangler deploy`.
 
 ## Costs
 
-One account costs $5 per month, the price of Workers Paid, and its included usage covers it. Transcribing a thousand voice messages adds about $0.26. Workers Free isn't enough: the first sync writes more rows than it allows in a day. [docs/costs.md](docs/costs.md) has the numbers.
+One account runs on Workers Free. Free allows 100,000 written rows a day, and past that every write fails until 00:00 UTC. This fork keeps the history import to about 50,000 rows a day, which leaves room for new messages and the connection. Free Workers AI covers about 200 minutes of voice transcription a day. One account keeps its Durable Object in memory all day, which uses about 85% of Free's daily allowance, so a second account doesn't fit. [docs/free-tier.md](docs/free-tier.md) explains the import and the limits.
+
+On Workers Paid, the original project's numbers in [docs/costs.md](docs/costs.md) apply.
 
 ## Is it safe?
 
@@ -190,11 +200,24 @@ You need [Bun](https://bun.sh).
 ```sh
 bun install
 printf 'SECRET=%s\n' "$(openssl rand -hex 32)" > .dev.vars
-bun run dev     # http://localhost:8787/accounts/dev
+bun run dev     # http://localhost:8787/accounts/personal
 bun run check   # types, lint, format and tests
 ```
 
-To deploy from your machine, run `bunx wrangler secret put SECRET` once and then `bun run deploy`.
+To deploy from your machine, run `bunx wrangler secret put SECRET` once and then `bun run deploy`. To keep your own domain and time zone out of the repository, copy `wrangler.jsonc` to `wrangler.personal.jsonc` (ignored by git), edit it, and deploy with `bunx wrangler deploy -c wrangler.personal.jsonc`.
+
+## What this fork changes
+
+Forked from [felipeadeildo/whatsapp-mcp](https://github.com/felipeadeildo/whatsapp-mcp) on 2026-11-29. Changes:
+
+- History from linking is staged, one row per chat per batch, and imported within daily budgets: recent messages first, deep chats first. Reads, search and actions import the messages they need. New code in `src/free/`; hooks in `src/account.ts` and `src/whatsapp/sync.ts`.
+- `search_messages` also scans history that isn't imported yet.
+- New tools `get_pending` and `set_deep_chat`, and import progress in `get_status` (`src/mcp/server.ts`).
+- Deep chats' voice messages are transcribed in the background, within a daily budget.
+- `ACCOUNTS` limits which account names exist (`src/index.ts`).
+- A name seen again no longer rewrites its row unless it is newer (`src/store/archive.ts`).
+
+The original project's copyright and license (GPL-3.0) apply to this fork.
 
 Message rendering and identity rules follow [mautrix-whatsapp](https://github.com/mautrix/whatsapp). Licensed under [GPL-3.0](LICENSE).
 

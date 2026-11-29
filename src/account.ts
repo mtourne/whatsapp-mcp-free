@@ -15,6 +15,9 @@ import { renderSVG } from "uqr"
 import { z } from "zod"
 
 import { handleApi } from "./api/rest"
+import { budgetFromEnv, DailyBudget } from "./free/budget"
+import { type PendingChat, pendingChats, untranscribed } from "./free/pending"
+import { searchTerms, snippetOf, type StagedStats, Staging } from "./free/staging"
 import { errorText, RequestError, whatsappStatus } from "./errors"
 import {
   Archive,
@@ -89,6 +92,10 @@ const ADDRESSING_TTL_MS = 10 * 60 * 1000
 // What GET /messages/:chat/:id/media serves at most; Durable Object responses stream, but WhatsApp's
 // download is buffered whole in memory first.
 const MAX_MEDIA_BYTES = 20 * 1024 * 1024
+// A deep chat's voice message that failed to transcribe is tried again after this long.
+const TRANSCRIBE_RETRY_MS = 6 * 60 * 60 * 1000
+// Voice messages without a length are counted as this many seconds against the budget.
+const UNKNOWN_VOICE_SECONDS = 60
 
 // The library types USync results as `unknown`.
 const AboutResult = z.object({ status: z.object({ status: z.string().nullish() }) })
@@ -114,8 +121,35 @@ export interface AccountStatus {
   readonly history: HistorySync
 }
 
+/** How the history import and the deep chats' transcription stand today. */
+export interface FreeTierStatus {
+  readonly staged: StagedStats
+  readonly importedToday: number
+  readonly importPerDay: number
+  readonly touchedToday: number
+  readonly touchPerDay: number
+  readonly transcribedSecondsToday: number
+  readonly transcribeSecondsPerDay: number
+  readonly deepChats: readonly string[]
+}
+
 export interface Overview extends AccountStatus {
   readonly archive: ArchiveStats
+  readonly freeTier: FreeTierStatus
+}
+
+export interface PendingOptions {
+  readonly since: number
+  readonly includeGroups: boolean
+  readonly includeMuted: boolean
+  readonly limit: number
+  readonly messagesPerChat: number
+  readonly transcribeVoice: boolean
+}
+
+export interface PendingEntry extends PendingChat {
+  readonly chat: ChatSummary | null
+  readonly messages: readonly ReadMessage[]
 }
 
 export interface SendRequest {
@@ -215,6 +249,10 @@ async function digest(parts: readonly string[]): Promise<string> {
 export class WhatsAppAccount extends DurableObject<Env> {
   private readonly store = durableKvStore(this.ctx.storage)
   private readonly archive = new Archive(this.ctx.storage)
+  private readonly staging = new Staging(this.ctx.storage, this.archive)
+  private readonly budget = new DailyBudget(this.ctx.storage, budgetFromEnv(this.env))
+  // Deep chats' voice messages that failed to transcribe, by chat and id, with when.
+  private readonly transcribeFailures = new Map<string, number>()
   private socket: Socket | null = null
   private opening: Promise<void> | null = null
   private state: ConnectionState = "idle"
@@ -282,6 +320,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
   async erase(): Promise<AccountStatus> {
     await this.logout()
     this.archive.clear()
+    this.staging.clear()
     this.webhooks.clear()
     this.ctx.storage.kv.delete(OWNER)
     // The next pairing starts from an empty archive, so it should not wait for the throttle.
@@ -314,7 +353,56 @@ export class WhatsAppAccount extends DurableObject<Env> {
     if (this.state === "idle" && (await this.ctx.storage.get<boolean>(WANTS_CONNECTION))) {
       void this.keepAlive()
     }
-    return { ...this.status(), archive: this.archive.stats() }
+    return { ...this.status(), archive: this.archive.stats(), freeTier: this.freeTierStatus() }
+  }
+
+  freeTierStatus(): FreeTierStatus {
+    const { limits } = this.budget
+    return {
+      staged: this.staging.stats(),
+      importedToday: this.budget.used("import"),
+      importPerDay: limits.import,
+      touchedToday: this.budget.used("touch"),
+      touchPerDay: limits.touch,
+      transcribedSecondsToday: this.budget.used("transcribe"),
+      transcribeSecondsPerDay: limits.transcribe,
+      deepChats: this.staging.deepChats(),
+    }
+  }
+
+  /** Marks a chat deep (imported first, voice transcribed in the background) or not. */
+  setDeep(chatJid: string, deep: boolean): { jid: string; deep: boolean; staged: number } {
+    const jid = this.resolveChat(chatJid)
+    this.staging.setDeep(jid, deep)
+    return { jid, deep, staged: this.staging.entries(jid).length }
+  }
+
+  /** Chats waiting on the owner, each with the messages since the owner last wrote there. */
+  async pending(options: PendingOptions): Promise<PendingEntry[]> {
+    const chats = pendingChats(this.ctx.storage, this.self(), {
+      since: options.since,
+      includeGroups: options.includeGroups,
+      includeMuted: options.includeMuted,
+      limit: options.limit,
+      now: Math.floor(Date.now() / 1000),
+    })
+    // Concurrent, so transcriptions across chats share one wait.
+    return Promise.all(
+      chats.map(async (entry) => ({
+        ...entry,
+        chat: this.archive.getChat(entry.chatJid),
+        messages: (
+          await this.getMessages(
+            {
+              chatJid: entry.chatJid,
+              limit: options.messagesPerChat,
+              after: entry.myLastAt ?? undefined,
+            },
+            options.transcribeVoice,
+          )
+        ).filter((message) => !message.fromMe),
+      })),
+    )
   }
 
   async alarm(): Promise<void> {
@@ -322,6 +410,12 @@ export class WhatsAppAccount extends DurableObject<Env> {
       if (await this.ctx.storage.get<boolean>(WANTS_CONNECTION)) await this.ensureConnected()
     } catch (error) {
       this.lastError = errorText(error)
+    }
+    try {
+      this.importStaged()
+      await this.transcribeDeep()
+    } catch (error) {
+      console.warn("free tier work failed:", errorText(error))
     } finally {
       await this.deliver()
     }
@@ -341,11 +435,9 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   async getMessages(query: MessageQuery, transcribeVoice: boolean): Promise<ReadMessage[]> {
     const senderJid = query.senderJid === undefined ? undefined : this.resolveChat(query.senderJid)
-    const messages = this.archive.getMessages({
-      ...query,
-      chatJid: this.resolveChat(query.chatJid),
-      senderJid,
-    })
+    const resolved = { ...query, chatJid: this.resolveChat(query.chatJid), senderJid }
+    this.fillPage(resolved)
+    const messages = this.archive.getMessages(resolved)
     return this.transcripts.read(messages, transcribeVoice)
   }
 
@@ -355,13 +447,15 @@ export class WhatsAppAccount extends DurableObject<Env> {
     around: number,
     transcribeVoice: boolean,
   ): Promise<ReadMessage[]> {
-    const messages = this.archive.getMessageContext(this.resolveChat(chatJid), id, around)
+    const chat = this.resolveChat(chatJid)
+    this.fillContext(chat, id, around)
+    const messages = this.archive.getMessageContext(chat, id, around)
     return this.transcripts.read(messages, transcribeVoice)
   }
 
   async viewMedia(chatJid: string, id: string): Promise<MediaView> {
     const chat = this.resolveChat(chatJid)
-    const message = this.archive.getMessage(chat, id)
+    const message = this.archivedMessage(chat, id)
     if (!message) throw new Error(`message ${id} not found in ${chat}`)
     return this.media.view(message)
   }
@@ -372,7 +466,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
    */
   async downloadMedia(chatJid: string, id: string): Promise<DownloadedMedia> {
     const chat = this.resolveChat(chatJid)
-    const message = this.archive.getMessage(chat, id)
+    const message = this.archivedMessage(chat, id)
     if (!message)
       throw new RequestError(404, "message_not_found", `message ${id} not found in ${chat}`)
     if (!message.media) throw new RequestError(409, "no_media", `message ${id} carries no media`)
@@ -391,7 +485,29 @@ export class WhatsAppAccount extends DurableObject<Env> {
   searchMessages(query: SearchQuery): SearchHit[] {
     const chatJid = query.chatJid === undefined ? undefined : this.resolveChat(query.chatJid)
     const senderJid = query.senderJid === undefined ? undefined : this.resolveChat(query.senderJid)
-    return this.archive.searchMessages({ ...query, chatJid, senderJid })
+    const hits = this.archive.searchMessages({ ...query, chatJid, senderJid })
+    if (hits.length >= query.limit || this.staging.stats().rows === 0) return hits
+    // History not imported yet is scanned, and the hits imported so they can be read and answered.
+    const terms = searchTerms(query.query)
+    const staged = this.staging.search({
+      terms,
+      chatJids: chatJid === undefined ? undefined : [chatJid],
+      senderJid,
+      before: query.before,
+      after: query.after,
+      limit: query.limit - hits.length,
+    })
+    const byChat = Map.groupBy(staged, (ref) => ref.chatJid)
+    for (const [chat, refs] of byChat)
+      this.touch(
+        chat,
+        refs.map((ref) => ref.i),
+      )
+    const found = staged.flatMap((ref) => {
+      const message = this.archive.getMessage(this.archive.canonical(ref.chatJid), ref.i)
+      return message ? [{ ...message, snippet: snippetOf(ref.x ?? "", terms) }] : []
+    })
+    return [...hits, ...found]
   }
 
   async send(request: SendRequest): Promise<SendResult> {
@@ -609,6 +725,9 @@ export class WhatsAppAccount extends DurableObject<Env> {
   async loadOlderMessages(chatJid: string, count: number): Promise<number> {
     const socket = this.connectedSocket()
     const jid = this.resolveChat(chatJid)
+    // Older history may still be staged; page back from the oldest message known at all.
+    const stagedOldest = this.staging.entries(jid).at(-1)
+    if (stagedOldest) this.touch(jid, [stagedOldest.i])
     const oldest = this.archive.oldestMessage(jid)
     if (!oldest) throw new Error(`no archived messages in ${jid} to page back from`)
     const { key } = this.rawMessage(jid, oldest.id)
@@ -896,6 +1015,89 @@ export class WhatsAppAccount extends DurableObject<Env> {
     return messageData(read, this.senderOf(read), this.self())
   }
 
+  // Imports staged messages someone needs now, within the day's allowance. Returns how
+  // many it imported.
+  private touch(chatJid: string, ids: readonly string[]): number {
+    if (ids.length === 0) return 0
+    const allowed = ids.slice(0, this.budget.remaining("touch"))
+    const imported = this.staging.importIds(chatJid, allowed)
+    this.budget.spend("touch", imported)
+    return imported
+  }
+
+  private archivedMessage(chatJid: string, id: string): ArchivedMessage | null {
+    const message = this.archive.getMessage(chatJid, id)
+    if (message || !this.staging.has(chatJid, id)) return message
+    this.touch(chatJid, [id])
+    return this.archive.getMessage(chatJid, id)
+  }
+
+  // Imports the staged messages that belong on this page, and no more: those newer than
+  // the oldest archived message the page would show.
+  private fillPage(query: MessageQuery): void {
+    if (this.staging.stats().rows === 0) return
+    const window: { before?: number; after?: number } = {}
+    if (query.before !== undefined) window.before = query.before
+    if (query.after !== undefined) window.after = query.after
+    const sender =
+      query.senderJid === undefined ? undefined : this.archive.canonical(query.senderJid)
+    const candidates = this.staging
+      .entries(query.chatJid, window)
+      .filter(
+        (entry) => sender === undefined || (entry.s && this.archive.canonical(entry.s) === sender),
+      )
+      .slice(0, query.limit)
+    if (candidates.length === 0) return
+    const page = this.archive.getMessages(query)
+    const cutoff = page.length >= query.limit ? (page[0]?.sentAt ?? 0) : Number.NEGATIVE_INFINITY
+    this.touch(
+      query.chatJid,
+      candidates.filter((entry) => entry.t > cutoff).map((entry) => entry.i),
+    )
+  }
+
+  // A staged message asked for in context comes with its staged neighbours.
+  private fillContext(chatJid: string, id: string, around: number): void {
+    if (this.archive.getRaw(chatJid, id) || this.staging.stats().rows === 0) return
+    const entries = this.staging.entries(chatJid)
+    const index = entries.findIndex((entry) => entry.i === id)
+    if (index < 0) return
+    const near = entries.slice(Math.max(0, index - around), index + around + 1)
+    this.touch(
+      chatJid,
+      near.map((entry) => entry.i),
+    )
+  }
+
+  // One staged row per alarm, within the day's import allowance.
+  private importStaged(): void {
+    const imported = this.staging.importNext(this.budget.remaining("import"))
+    if (imported) this.budget.spend("import", imported)
+  }
+
+  // One voice message per alarm from the deep chats, newest first, within the day's minutes.
+  private async transcribeDeep(): Promise<void> {
+    if (this.state !== "open" || this.budget.remaining("transcribe") <= 0) return
+    const now = Date.now()
+    for (const [key, at] of this.transcribeFailures) {
+      if (now - at > TRANSCRIBE_RETRY_MS) this.transcribeFailures.delete(key)
+    }
+    const [next] = untranscribed(
+      this.ctx.storage,
+      this.staging.deepChats(),
+      new Set(this.transcribeFailures.keys()),
+      1,
+    )
+    if (!next) return
+    const message = this.archive.getMessage(next.chatJid, next.id)
+    if (!message) return
+    this.budget.spend("transcribe", message.media?.seconds ?? UNKNOWN_VOICE_SECONDS)
+    const [read] = await this.transcripts.read([message], true)
+    if (read && read.transcript === null && read.transcriptStatus !== "pending") {
+      this.transcribeFailures.set(`${next.chatJid}\u0000${next.id}`, now)
+    }
+  }
+
   // Concurrent callers share one attempt.
   private ensureConnected(): Promise<void> {
     if (this.socket) return Promise.resolve()
@@ -930,6 +1132,13 @@ export class WhatsAppAccount extends DurableObject<Env> {
         if (progress !== null) this.historyProgress = progress
       },
       onChanges: (changes) => this.publish(changes),
+      stageHistory: (messages) => this.staging.stage(messages),
+      // An edit, deletion or reaction to a message still staged imports it first.
+      beforeChange: (chatJid, id) => {
+        if (!this.archive.getRaw(chatJid, id) && this.staging.has(chatJid, id)) {
+          this.touch(chatJid, [id])
+        }
+      },
     })
     this.socket = socket
   }
@@ -1024,6 +1233,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
   // Edits, reactions, receipts and history requests must reference the key with
   // the JIDs WhatsApp addressed the message with, not the canonical ones.
   private rawMessage(chatJid: string, messageId: string): KeyedMessage {
+    if (!this.archive.getRaw(chatJid, messageId)) this.touch(chatJid, [messageId])
     const raw = this.archive.getRaw(chatJid, messageId)
     if (!raw) {
       throw new RequestError(

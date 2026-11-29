@@ -2,3 +2,6 @@ node_modules/
 .wrangler/
 .dev.vars
 .env
+
+# Your own deploy settings (domain, time zone), used with `wrangler -c`.
+wrangler.personal.jsonc

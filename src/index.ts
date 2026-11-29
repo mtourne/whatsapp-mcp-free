@@ -44,10 +44,12 @@ export default {
     const config = readAuthConfig(env)
     if (typeof config === "string") return new Response(config, { status: 500 })
     const url = new URL(request.url)
+    const accounts = allowedAccounts(env)
 
     const wellKnown = WELL_KNOWN_ROUTE.exec(url.pathname)
     if (wellKnown) {
       const [, document, accountId = "", mcpSuffix] = wellKnown
+      if (accounts && !accounts.has(accountId)) return notFound()
       const isResource = document === "oauth-protected-resource"
       if (!allowsOAuth(config.mode) || isResource !== Boolean(mcpSuffix)) return notFound()
       const oauth = accountOAuth(url.origin, accountId, config)
@@ -57,6 +59,7 @@ export default {
     const match = ACCOUNT_ROUTE.exec(url.pathname)
     if (!match) return notFound()
     const [, accountId = "", action = ""] = match
+    if (accounts && !accounts.has(accountId)) return notFound()
     const oauth = allowsOAuth(config.mode) ? accountOAuth(url.origin, accountId, config) : null
 
     switch (action) {
@@ -90,6 +93,16 @@ export default {
     }
   },
 } satisfies ExportedHandler<Env>
+
+// ACCOUNTS lists the account names that exist, so the secret alone cannot open a new,
+// unowned account that any number could link. Empty allows any name.
+function allowedAccounts(env: Env): ReadonlySet<string> | null {
+  const names = (env.ACCOUNTS ?? "")
+    .split(",")
+    .map((name) => name.trim())
+    .filter((name) => name.length > 0)
+  return names.length > 0 ? new Set(names) : null
+}
 
 async function rest(
   request: Request,
