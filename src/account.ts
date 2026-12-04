@@ -112,6 +112,10 @@ const MAX_MEDIA_BYTES = 20 * 1024 * 1024
 const TRANSCRIBE_RETRY_MS = 6 * 60 * 60 * 1000
 // Voice messages without a length are counted as this many seconds against the budget.
 const UNKNOWN_VOICE_SECONDS = 60
+// The engine announces "available" on connect and again once the push name syncs.
+// While a linked device is available, WhatsApp holds back the phone's notifications,
+// so the server says "unavailable" after connecting, and once more after the sync.
+const UNAVAILABLE_AGAIN_MS = 20_000
 
 // The library types USync results as `unknown`.
 const AboutResult = z.object({ status: z.object({ status: z.string().nullish() }) })
@@ -1277,6 +1281,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
       this.qrSvg = null
       this.lastError = null
       this.connectionChanged("linked", me, null)
+      this.ctx.waitUntil(this.stayUnavailable(socket))
       this.ctx.waitUntil(this.refreshGroups())
     } else if (update.connection === "close") {
       // `close` is terminal for this socket; the next heartbeat builds a new one,
@@ -1293,6 +1298,20 @@ export class WhatsAppAccount extends DurableObject<Env> {
       }
       this.catchUp.resolve()
     }
+  }
+
+  // An explicit presence also stops the engine's automatic "available" announcements.
+  // A socket closed in the meantime, as at the end of a visit, is left alone.
+  private async stayUnavailable(socket: Socket): Promise<void> {
+    const unavailable = async () => {
+      if (this.socket !== socket) return
+      await socket.sendPresenceUpdate("unavailable").catch((error: unknown) => {
+        console.warn("presence update failed:", errorText(error))
+      })
+    }
+    await unavailable()
+    await scheduler.wait(UNAVAILABLE_AGAIN_MS)
+    await unavailable()
   }
 
   // Reconnects are frequent and subjects rarely change, so this is throttled.
