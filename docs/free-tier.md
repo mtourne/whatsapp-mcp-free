@@ -8,7 +8,7 @@ When you link your phone, it sends your recent history in batches during the fir
 
 Staged messages move into the archive in three ways:
 
-- In the background: every 30 seconds the server imports one staged row, up to `IMPORT_PER_DAY` messages a day. The order is: recent messages (last 14 days) in deep chats, then recent messages in every chat, then older history in deep chats, then the rest, newest first.
+- In the background: each time the server wakes (every 30 seconds while connected, and at each visit otherwise), it imports one staged row, up to `IMPORT_PER_DAY` messages a day. The order is: recent messages (last 14 days) in deep chats, then recent messages in every chat, then older history in deep chats, then the rest, newest first.
 - When something needs them: reading a chat imports the staged messages that page shows. Opening a message in context imports it and its neighbours. Replying, reacting, viewing media, and edits, deletions or reactions that arrive from WhatsApp all import their target message first. These draw on `TOUCH_PER_DAY`.
 - When you ask the phone for more: messages from `load_older_messages` are written straight away.
 
@@ -18,7 +18,7 @@ Staged messages move into the archive in three ways:
 
 ## Deep chats
 
-`set_deep_chat` marks a chat as deep. A deep chat's history imports before other chats'. Its voice messages are also transcribed in the background, one every 30 seconds, up to `DEEP_TRANSCRIBE_MINUTES` of audio a day, so search reaches what was said in them. Other chats' voice messages are transcribed when a read returns them.
+`set_deep_chat` marks a chat as deep. A deep chat's history imports before other chats'. Its voice messages are also transcribed in the background, one each time the server wakes while connected to WhatsApp, up to `DEEP_TRANSCRIBE_MINUTES` of audio a day, so search reaches what was said in them. Other chats' voice messages are transcribed when a read returns them.
 
 Old voice messages can only be transcribed while your phone is online and still has the file. WhatsApp's servers drop media after a few weeks, and the server then asks the phone to upload it again. A voice message that fails is retried after six hours.
 
@@ -39,9 +39,9 @@ It works from who spoke last, not from unread counts, because opening a chat on 
 | `TOUCH_PER_DAY`           | 1500    | Staged messages imported because a read, search or action needed them   |
 | `DEEP_TRANSCRIBE_MINUTES` | 120     | Minutes of deep-chat voice messages transcribed in the background a day |
 
-At about 9 rows per message, the defaults spend up to about 50,000 rows a day on history. That leaves room for live messages, the 30-second heartbeat and the session keys. Free Workers AI covers about 200 minutes of Whisper transcription a day. Image descriptions and on-read transcription share that allowance.
+At about 9 rows per message, the defaults spend up to about 50,000 rows a day on history. That leaves room for live messages, the visits to WhatsApp and the session keys. Free Workers AI covers about 200 minutes of Whisper transcription a day. Image descriptions and on-read transcription share that allowance.
 
-One account uses about 85% of the free Durable Object time (the object stays in memory all day at 128 MB). A second account won't fit.
+The server connects to WhatsApp only for short visits and while it is used (see ADR 0006), so one account uses a small part of the free Durable Object time. Run one account anyway: the 100,000-row daily write limit is shared by everything in your Cloudflare account, and the import budgets apply per account.
 
 ## Deploying
 

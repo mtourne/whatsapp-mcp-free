@@ -1,6 +1,8 @@
-// One Durable Object per WhatsApp account. An open outbound WebSocket pins it for
-// at most 15 minutes and an idle object is evicted after 70-140s, so a 30s alarm
-// keeps it in memory and rebuilds the socket after evictions and deploys.
+// One Durable Object per WhatsApp account. The socket to WhatsApp is open only while
+// the tide says so (see tide.ts): a visit to catch up every few minutes, someone using
+// the account, a QR code, the history after a link, or a live webhook. While it is open
+// a 30s alarm rebuilds it after drops, evictions and deploys; while it is closed the
+// object sleeps until the next visit.
 import {
   createAuthenticationState,
   DisconnectReason,
@@ -36,7 +38,8 @@ import { durableKvStore } from "./store/durable-kv"
 import type { Identity } from "./store/names"
 import { type ReadMessage, speechFromEnv, voiceTranscripts } from "./transcribe"
 import { documentsFromEnv, type MediaView, mediaViewer, visionFromEnv } from "./view-media"
-import { fetchWaWebVersion } from "./wa-version"
+import { Tide } from "./tide"
+import { waWebVersion } from "./wa-version"
 import { type ContactName, removeContact, resolveAddress, saveContact } from "./whatsapp/contacts"
 import { whatsappMedia } from "./whatsapp/media"
 import { decodeRaw, type KeyedMessage } from "./whatsapp/raw"
@@ -71,6 +74,17 @@ import { type CreatedVia, type Delivery, type Webhook, WebhookStore } from "./we
 import "./wasm"
 
 const HEARTBEAT_MS = 30_000
+// Connecting and taking what WhatsApp held usually takes seconds; a visit gives up after this.
+const VISIT_MAX_MS = 60_000
+const DEFAULT_VISIT_MINUTES = 5
+// How long the socket stays open after someone last used the account.
+const USE_MS = 2 * 60 * 1000
+// How long a request waits for the socket to open and catch up.
+const WAKE_WAIT_MS = 15_000
+// WhatsApp rotates the QR code for about 160s before giving up.
+const PAIRING_MS = 3 * 60 * 1000
+// The phone starts sending history within a minute or two of a link.
+const FIRST_HISTORY_MS = 3 * 60 * 1000
 const WANTS_CONNECTION = "wants_connection"
 const IMPLICIT_DEDUP_SECONDS = 120
 const EXPLICIT_DEDUP_SECONDS = 24 * 60 * 60
@@ -83,6 +97,8 @@ const GROUP_REFRESH_MS = 6 * 60 * 60 * 1000
 const HISTORY_IDLE_MS = 45_000
 // Set while a number is linked, so reconnects are not reported as new links.
 const LINKED = "linked"
+// When the last visit to WhatsApp started. Outlives hibernation, which forgets memory.
+const LAST_VISIT_AT = "last_visit_at"
 const SECRET_GRACE_MS = 24 * 60 * 60 * 1000
 const PRUNE_EVERY_MS = 60 * 60 * 1000
 // WhatsApp lets the sender edit a message for 15 minutes; later edits reach nobody.
@@ -100,7 +116,15 @@ const UNKNOWN_VOICE_SECONDS = 60
 // The library types USync results as `unknown`.
 const AboutResult = z.object({ status: z.object({ status: z.string().nullish() }) })
 
-export type ConnectionState = "idle" | "connecting" | "pairing" | "open" | "closed" | "logged_out"
+// "asleep": linked, with the socket closed until the next visit or use.
+export type ConnectionState =
+  | "idle"
+  | "connecting"
+  | "pairing"
+  | "open"
+  | "asleep"
+  | "closed"
+  | "logged_out"
 
 export interface HistorySync {
   readonly active: boolean
@@ -238,6 +262,19 @@ function numberOf(socket: Socket | null): string | null {
   return id ? jidNormalizedUser(id) : null
 }
 
+function visitEveryMs(env: Env): number {
+  const minutes = Number(env.VISIT_MINUTES || DEFAULT_VISIT_MINUTES)
+  return Number.isFinite(minutes) && minutes >= 0
+    ? minutes * 60 * 1000
+    : DEFAULT_VISIT_MINUTES * 60 * 1000
+}
+
+function settled(): PromiseWithResolvers<void> {
+  const done = Promise.withResolvers<void>()
+  done.resolve()
+  return done
+}
+
 async function digest(parts: readonly string[]): Promise<string> {
   const bytes = await crypto.subtle.digest(
     "SHA-256",
@@ -253,9 +290,16 @@ export class WhatsAppAccount extends DurableObject<Env> {
   private readonly budget = new DailyBudget(this.ctx.storage, budgetFromEnv(this.env))
   // Deep chats' voice messages that failed to transcribe, by chat and id, with when.
   private readonly transcribeFailures = new Map<string, number>()
+  private readonly tide = new Tide({
+    visitEveryMs: visitEveryMs(this.env),
+    heartbeatMs: HEARTBEAT_MS,
+    visitMaxMs: VISIT_MAX_MS,
+  })
   private socket: Socket | null = null
+  // Settles when the socket has taken what WhatsApp held for it, or is gone.
+  private catchUp = settled()
   private opening: Promise<void> | null = null
-  private state: ConnectionState = "idle"
+  private state: ConnectionState = this.restingState()
   private qrSvg: string | null = null
   private lastError: string | null = null
   private refused: string | null = null
@@ -264,7 +308,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
   private readonly files = whatsappMedia({
     raw: (chatJid, id) => this.archive.getRaw(chatJid, id),
     saveRaw: (chatJid, id, raw) => this.archive.saveRaw(chatJid, id, raw),
-    socket: () => this.connectedSocket(),
+    socket: () => this.connected(),
   })
   private readonly transcripts = voiceTranscripts({
     speech: speechFromEnv(this.env),
@@ -293,14 +337,28 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   /** The REST API for programs; the Worker has already authenticated the caller. */
   override async fetch(request: Request): Promise<Response> {
+    await this.wake()
     return handleApi(request, this)
   }
 
   async start(): Promise<AccountStatus> {
     this.refused = null
     await this.ctx.storage.put(WANTS_CONNECTION, true)
-    await this.keepAlive()
+    if (this.linked()) this.tide.hold("use", Date.now() + USE_MS)
+    else this.tide.hold("pairing", Date.now() + PAIRING_MS)
+    await this.tick()
     return this.status()
+  }
+
+  /**
+   * Someone is using the account: keeps the socket open a while, and waits for it to
+   * open and take what WhatsApp held, so reads see the latest messages.
+   */
+  async wake(): Promise<void> {
+    if (!this.linked()) return
+    this.tide.hold("use", Date.now() + USE_MS)
+    await this.tick()
+    await Promise.race([this.catchUp.promise, scheduler.wait(WAKE_WAIT_MS)])
   }
 
   async logout(): Promise<AccountStatus> {
@@ -311,7 +369,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
     else await this.socket?.end(undefined)
     this.forgetCredentials()
     this.connectionChanged("unlinked", me, null)
-    await this.scheduleAlarm()
+    await this.tick()
     return this.status()
   }
 
@@ -348,11 +406,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
     }
   }
 
-  // Also wakes a connection that should be up, instead of waiting for the next alarm.
   async overview(): Promise<Overview> {
-    if (this.state === "idle" && (await this.ctx.storage.get<boolean>(WANTS_CONNECTION))) {
-      void this.keepAlive()
-    }
     return { ...this.status(), archive: this.archive.stats(), freeTier: this.freeTierStatus() }
   }
 
@@ -407,7 +461,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   async alarm(): Promise<void> {
     try {
-      if (await this.ctx.storage.get<boolean>(WANTS_CONNECTION)) await this.ensureConnected()
+      await this.tick()
     } catch (error) {
       this.lastError = errorText(error)
     }
@@ -511,7 +565,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
   }
 
   async send(request: SendRequest): Promise<SendResult> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const chatJid = this.resolveChat(request.to)
     const targets = await this.mentionTargets(chatJid, request.mentions ?? [])
     const mentions = targets.map((target) => target.jid)
@@ -532,7 +586,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
   }
 
   async react(chatJid: string, messageId: string, emoji: string): Promise<void> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const jid = this.resolveChat(chatJid)
     const { key } = this.rawMessage(jid, messageId)
     await socket.sendMessage(jid, { react: { text: emoji, key } })
@@ -543,7 +597,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   /** Returns the chat's JID, resolved from a phone number if one was given. */
   async editMessage(chatJid: string, messageId: string, text: string): Promise<string> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const jid = this.resolveChat(chatJid)
     const { key } = this.rawMessage(jid, messageId)
     if (!key.fromMe) {
@@ -570,7 +624,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
   }
 
   async deleteMessage(chatJid: string, messageId: string): Promise<void> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const jid = this.resolveChat(chatJid)
     const { key } = this.rawMessage(jid, messageId)
     await socket.sendMessage(jid, { delete: key })
@@ -580,7 +634,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
   }
 
   async markRead(chatJid: string): Promise<number> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const jid = this.resolveChat(chatJid)
     const unread = Math.max(this.archive.getChat(jid)?.unreadCount ?? 0, 1)
     const keys = this.archive
@@ -594,7 +648,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   /** Sends a read receipt for one received message; returns the chat's JID. */
   async markMessageRead(chatJid: string, messageId: string): Promise<string> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const jid = this.resolveChat(chatJid)
     const { key } = this.rawMessage(jid, messageId)
     if (key.fromMe) {
@@ -613,15 +667,15 @@ export class WhatsAppAccount extends DurableObject<Env> {
   }
 
   async saveContact(target: string, name: ContactName): Promise<Identity> {
-    return saveContact(this.connectedSocket(), this.archive, target, name)
+    return saveContact(await this.connected(), this.archive, target, name)
   }
 
   async removeContact(target: string): Promise<Identity> {
-    return removeContact(this.connectedSocket(), this.archive, target)
+    return removeContact(await this.connected(), this.archive, target)
   }
 
   async checkNumbers(phones: readonly string[]): Promise<NumberCheck[]> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const results =
       (await socket.onWhatsApp(...phones.map((phone) => `${phone}@s.whatsapp.net`))) ?? []
     return phones.map((phone) => {
@@ -660,7 +714,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   /** Shows "typing…" or "recording audio…" in a chat until a message goes out, `paused`, or about 25 s pass. */
   async setPresence(chatJid: string, state: Presence): Promise<void> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const jid = this.resolveChat(chatJid)
     await socket.sendPresenceUpdate(state === "typing" ? "composing" : state, jid)
   }
@@ -703,7 +757,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
   }
 
   async getProfile(jid: string): Promise<Profile> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const target = this.resolveChat(jid)
     // Both lookups fail when the contact hides them from us; that is not an error.
     const [picture, statuses] = await Promise.all([
@@ -723,7 +777,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   // Returns how many messages the phone sent back within HISTORY_WAIT_MS.
   async loadOlderMessages(chatJid: string, count: number): Promise<number> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const jid = this.resolveChat(chatJid)
     // Older history may still be staged; page back from the oldest message known at all.
     const stagedOldest = this.staging.entries(jid).at(-1)
@@ -769,6 +823,8 @@ export class WhatsAppAccount extends DurableObject<Env> {
       secret,
       Date.now(),
     )
+    // An active webhook keeps the socket open, so events arrive as they happen.
+    this.ctx.waitUntil(this.tick())
     return { webhook, secret }
   }
 
@@ -787,11 +843,14 @@ export class WhatsAppAccount extends DurableObject<Env> {
     const webhook = this.webhooks.update(id, patch, now)
     if (!webhook) return null
     if (patch.enabled) this.ctx.waitUntil(this.deliver())
+    this.ctx.waitUntil(this.tick())
     return { webhook, secret }
   }
 
   deleteWebhook(id: string): boolean {
-    return this.webhooks.delete(id)
+    const deleted = this.webhooks.delete(id)
+    this.ctx.waitUntil(this.tick())
+    return deleted
   }
 
   /** Sends `webhook.test` right away, outside the queue, and says how it went. */
@@ -807,23 +866,60 @@ export class WhatsAppAccount extends DurableObject<Env> {
     })
   }
 
-  // WhatsApp's CDN drops media after a few weeks. The phone, when online, can upload
-  // it again under a new path.
-  private async keepAlive(): Promise<void> {
-    await this.ensureConnected()
-    await this.scheduleAlarm()
+  // Opens or closes the socket as the tide says, and sets the one alarm for whichever
+  // comes first: the tide's next look or the next webhook retry. Everything that needs
+  // the alarm goes through here. A socket that fails to open is reported in the status,
+  // not thrown: reads work from the archive without it.
+  private async tick(): Promise<void> {
+    const wants = (await this.ctx.storage.get<boolean>(WANTS_CONNECTION)) ?? false
+    const linked = this.linked()
+    const now = Date.now()
+    const plan = wants
+      ? this.tide.plan(now, {
+          linked,
+          live: this.webhooks.hasActive(),
+          lastVisitAt: this.ctx.storage.kv.get<number>(LAST_VISIT_AT) ?? null,
+        })
+      : { open: false, visit: false, wakeAt: null }
+    if (plan.visit) this.ctx.storage.kv.put(LAST_VISIT_AT, now)
+    if (plan.open) {
+      await this.ensureConnected().catch((error: unknown) => {
+        this.lastError = errorText(error)
+      })
+    } else {
+      await this.sleep()
+      // Nobody scanned the QR code in time; the page offers to link again.
+      if (wants && !linked) await this.ctx.storage.put(WANTS_CONNECTION, false)
+    }
+    await this.setAlarm(plan.wakeAt)
   }
 
-  // One alarm serves the heartbeat and the webhook retries: it is set for whichever
-  // comes first, and never pushed later, so steady traffic cannot starve the heartbeat.
-  private async scheduleAlarm(): Promise<void> {
+  // Closes the socket on purpose. Its last updates are ignored, as for any dropped socket.
+  private async sleep(): Promise<void> {
+    // A socket still being built would land after this and stay open.
+    await this.opening?.catch(() => undefined)
+    const socket = this.socket
+    this.socket = null
+    this.catchUp.resolve()
+    this.qrSvg = null
+    if (this.state !== "logged_out") this.state = this.restingState()
+    await socket?.end(undefined)
+  }
+
+  private linked(): boolean {
+    return this.ctx.storage.kv.get<boolean>(LINKED) ?? false
+  }
+
+  // What the state is with no socket, also for a new object before it plans.
+  private restingState(): ConnectionState {
+    return this.linked() ? "asleep" : "idle"
+  }
+
+  // Never pushed later, so steady webhook traffic cannot starve the tide.
+  private async setAlarm(wakeAt: number | null): Promise<void> {
     const now = Date.now()
-    const wants = await this.ctx.storage.get<boolean>(WANTS_CONNECTION)
     const due = this.webhooks.nextDueAt()
-    const times = [
-      ...(wants ? [now + HEARTBEAT_MS] : []),
-      ...(due === null ? [] : [Math.max(due, now)]),
-    ]
+    const times = [wakeAt, due].filter((time) => time !== null).map((time) => Math.max(time, now))
     if (times.length === 0) {
       await this.ctx.storage.deleteAlarm()
       return
@@ -886,7 +982,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   // Asks WhatsApp, and learns each member's LID and phone pair on the way.
   private async groupMetadata(groupJid: string): Promise<GroupMetadata> {
-    const socket = this.connectedSocket()
+    const socket = await this.connected()
     const jid = jidNormalizedUser(groupJid)
     if (!jid.endsWith("@g.us"))
       throw new RequestError(400, "invalid_address", `${jid} is not a group`)
@@ -1000,7 +1096,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
     } catch (error) {
       console.warn("webhook delivery failed:", errorText(error))
     } finally {
-      await this.scheduleAlarm()
+      await this.tick()
     }
   }
 
@@ -1109,9 +1205,10 @@ export class WhatsAppAccount extends DurableObject<Env> {
 
   private async openSocket(): Promise<void> {
     this.state = "connecting"
+    this.catchUp = Promise.withResolvers()
     const [auth, version] = await Promise.all([
       createAuthenticationState(this.store),
-      fetchWaWebVersion(),
+      waWebVersion(this.ctx.storage.kv),
     ])
     // The socket connects on creation; progress arrives as `connection.update`.
     const socket = makeSocket({ auth, version })
@@ -1129,6 +1226,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
       },
       onHistoryBatch: (progress) => {
         this.historyBatchAt = Date.now()
+        this.tide.hold("history", this.historyBatchAt + HISTORY_IDLE_MS)
         if (progress !== null) this.historyProgress = progress
       },
       onChanges: (changes) => this.publish(changes),
@@ -1154,6 +1252,12 @@ export class WhatsAppAccount extends DurableObject<Env> {
   }
 
   private onConnectionUpdate(socket: Socket, update: HostConnectionUpdate): void {
+    if (update.receivedPendingNotifications === true) {
+      this.catchUp.resolve()
+      this.tide.release("visit")
+      // A visit ends here, unless something else holds the socket.
+      this.ctx.waitUntil(this.tick())
+    }
     if (update.qr) {
       this.state = "pairing"
       this.qrSvg = renderSVG(update.qr)
@@ -1167,6 +1271,8 @@ export class WhatsAppAccount extends DurableObject<Env> {
         return
       }
       if (me && !owner) this.ctx.storage.kv.put(OWNER, me)
+      this.tide.release("pairing")
+      if (!this.linked()) this.tide.hold("history", Date.now() + FIRST_HISTORY_MS)
       this.state = "open"
       this.qrSvg = null
       this.lastError = null
@@ -1185,6 +1291,7 @@ export class WhatsAppAccount extends DurableObject<Env> {
         this.socket = null
         this.state = "closed"
       }
+      this.catchUp.resolve()
     }
   }
 
@@ -1192,6 +1299,8 @@ export class WhatsAppAccount extends DurableObject<Env> {
   private async refreshGroups(): Promise<void> {
     const last = (await this.ctx.storage.get<number>(GROUPS_REFRESHED_AT)) ?? 0
     if (!this.socket || Date.now() - last < GROUP_REFRESH_MS) return
+    // Kept open for the refresh, which may outlast a visit.
+    this.tide.hold("use", Date.now() + USE_MS)
     await this.ctx.storage.put(GROUPS_REFRESHED_AT, Date.now())
     await refreshGroupNames(this.socket, this.archive).catch((error: Error) => {
       console.warn("group refresh failed:", error.message)
@@ -1214,12 +1323,13 @@ export class WhatsAppAccount extends DurableObject<Env> {
     this.lastError = `${me} is not the owner of this account`
     this.connectionChanged("refused", me, this.lastError)
     await this.ctx.storage.put(WANTS_CONNECTION, false)
-    await this.scheduleAlarm()
+    await this.tick()
     await socket.logout().catch(() => socket.end(undefined))
     this.store.clear()
   }
 
-  private connectedSocket(): Socket {
+  private async connected(): Promise<Socket> {
+    await this.wake()
     if (!this.socket || this.state !== "open") {
       throw new RequestError(503, "not_connected", `WhatsApp is not connected (${this.state})`)
     }

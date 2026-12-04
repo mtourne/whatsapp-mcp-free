@@ -156,7 +156,7 @@ flowchart LR
   account -- "voice messages, images" --> ai["Workers AI<br/>speech to text, vision"]
 ```
 
-Each account lives in its own [Durable Object](https://developers.cloudflare.com/durable-objects/), a small server with its own SQLite database. Inside it runs [baileyrs](https://github.com/oxidezap/baileyrs), a WhatsApp client built on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust). An alarm every 30 seconds keeps it connected, also after deploys.
+Each account lives in its own [Durable Object](https://developers.cloudflare.com/durable-objects/), a small server with its own SQLite database. Inside it runs [baileyrs](https://github.com/oxidezap/baileyrs), a WhatsApp client built on [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust). It connects to WhatsApp every 5 minutes to fetch new messages, and whenever your assistant needs it ([ADR 0006](docs/adr/0006-socket-open-only-while-something-needs-it.md)).
 
 Your phone sends your recent history when you link, and the archive keeps every message after that, even the ones deleted for everyone, marked as deleted. If WhatsApp unlinks the device, link the same number again and the archive picks up where it stopped. Only **Erase the archive** on the pairing page deletes it ([ADR 0003](docs/adr/0003-archive-outlives-the-link.md)).
 
@@ -178,12 +178,13 @@ The server transcribes a voice message the first time your assistant reads it, a
 | `IMPORT_PER_DAY`          | Variable | History messages imported per day in the background. `4000` by default                                       |
 | `TOUCH_PER_DAY`           | Variable | History messages imported per day because a read, search or action needed them. `1500` by default            |
 | `DEEP_TRANSCRIBE_MINUTES` | Variable | Minutes of deep chats' voice messages transcribed per day in the background. `120` by default                |
+| `VISIT_MINUTES`           | Variable | Minutes between checks for new messages. `5` if unset, `0` stays connected                                   |
 
 Set them in `wrangler.jsonc`, or with `--var NAME:value` on `wrangler deploy`.
 
 ## Costs
 
-One account runs on Workers Free. Free allows 100,000 written rows a day, and past that every write fails until 00:00 UTC. This fork keeps the history import to about 50,000 rows a day, which leaves room for new messages and the connection. Free Workers AI covers about 200 minutes of voice transcription a day. One account keeps its Durable Object in memory all day, which uses about 85% of Free's daily allowance, so a second account doesn't fit. [docs/free-tier.md](docs/free-tier.md) explains the import and the limits.
+One account runs on Workers Free. Free allows 100,000 written rows a day, and past that every write fails until 00:00 UTC. This fork keeps the history import to about 50,000 rows a day, which leaves room for new messages and the connection. Free Workers AI covers about 200 minutes of voice transcription a day. The server connects to WhatsApp for a short visit every `VISIT_MINUTES` and while your assistant uses it, so its Durable Object is in memory a small part of the day. Run one account: the daily write limit is shared by everything in your Cloudflare account, and the import budgets are per account. [docs/free-tier.md](docs/free-tier.md) explains the import and the limits.
 
 On Workers Paid, the original project's numbers in [docs/costs.md](docs/costs.md) apply.
 
